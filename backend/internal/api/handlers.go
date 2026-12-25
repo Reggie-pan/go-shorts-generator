@@ -148,6 +148,8 @@ func (h *Handlers) CancelJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "找不到任務"})
 		return
 	}
+	// 先立即觸發取消，中斷執行中的 FFmpeg/TTS/AI 子程序
+	h.Queue.Cancel(id)
 	rec.Status = job.StatusCanceled
 	rec.Progress = 0
 	rec.ErrorMessage = "使用者取消"
@@ -156,7 +158,6 @@ func (h *Handlers) CancelJob(w http.ResponseWriter, r *http.Request) {
 	if err := h.Store.UpdateJob(rec); err != nil {
 		log.Error().Err(err).Str("job", id).Msg("取消任務時更新資料庫失敗")
 	}
-	h.Queue.Cancel(id)
 	_ = os.RemoveAll(rec.BasePath)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "canceled"})
 }
@@ -446,9 +447,9 @@ func (h *Handlers) PreviewSubtitle(w http.ResponseWriter, r *http.Request) {
 		req.Text = "預覽文字 Preview"
 	}
 
-	// 確保預設值
+	// 確保預設值（與 job.go 保持一致，避免預設 16 觸發舊版放大計算）
 	if req.Style.Size == 0 {
-		req.Style.Size = 16
+		req.Style.Size = 36
 	}
 	if req.Style.Font == "" {
 		req.Style.Font = "Noto Sans TC"
@@ -685,9 +686,11 @@ func (h *Handlers) AddProgressBarOnly(w http.ResponseWriter, r *http.Request) {
 		"-filter_complex", filterComplex,
 		"-c:v", "libx264",
 		"-preset", "veryfast",
-		"-crf", "23",
+		"-crf", "21",
+		"-pix_fmt", "yuv420p",
 		"-threads", h.Config.FFmpegThreads,
 		"-c:a", "copy",
+		"-movflags", "+faststart",
 		outputVideo,
 	)
 

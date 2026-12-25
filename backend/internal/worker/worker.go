@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -89,9 +91,18 @@ func (w *Worker) processJobWithRecovery(ctx context.Context, id string) {
 	rec.UpdatedAt = time.Now()
 	_ = w.store.UpdateJob(rec)
 	log.Info().Str("job", rec.ID).Msg("開始處理任務")
-	if err := w.process(ctx, rec); err != nil {
+
+	// 建立任務專屬 Cancel Context 並註冊至 Queue，以支援執行中即時取消
+	jobCtx, cancelJob := context.WithCancel(ctx)
+	w.queue.RegisterCancel(id, cancelJob)
+	defer func() {
+		w.queue.UnregisterCancel(id)
+		cancelJob()
+	}()
+
+	if err := w.process(jobCtx, rec); err != nil {
 		// 如果任務已被標記為取消，則不應該更新為失敗狀態
-		if w.queue.IsCanceled(id) {
+		if w.queue.IsCanceled(id) || jobCtx.Err() == context.Canceled {
 			log.Info().Str("job", id).Msg("任務已被手動取消，跳過失敗狀態更新")
 			return
 		}
@@ -159,16 +170,24 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 
 	log.Info().Str("job", rec.ID).Msg("AI 斷句中...")
 	var lines []string
+	maxLineWidth := rec.Request.SubtitleStyle.MaxLineWidth
 	if w.aiClient != nil {
 		maxRetries := 3
 		for i := 0; i <= maxRetries; i++ {
-			lines, err = w.aiClient.SegmentText(rec.Request.Script, rec.Request.SubtitleStyle.MaxLineWidth)
+			lines, err = w.aiClient.SegmentTextContext(ctx, rec.Request.Script, maxLineWidth)
 			if err == nil {
 				break
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if i < maxRetries {
 				log.Warn().Err(err).Int("retry", i+1).Msg("AI 斷句失敗，5秒後重試")
-				time.Sleep(5 * time.Second)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+				}
 			}
 		}
 	}
@@ -178,30 +197,37 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 		} else {
 			log.Info().Msg("無 AI 客戶端，使用規則斷句")
 		}
-		lines = utils.SplitScript(rec.Request.Script, rec.Request.SubtitleStyle.MaxLineWidth)
+		lines = utils.SplitScript(rec.Request.Script, maxLineWidth)
+	} else if maxLineWidth > 0 {
+		// 若 AI 回傳單句嚴重超長（超過 maxLen * 2），用規則斷句進行二次保底切分
+		var checkedLines []string
+		for _, seg := range lines {
+			if len([]rune(seg)) > maxLineWidth*2 {
+				checkedLines = append(checkedLines, utils.SplitScript(seg, maxLineWidth)...)
+			} else {
+				checkedLines = append(checkedLines, seg)
+			}
+		}
+		lines = checkedLines
 	}
 
-	for i, line := range lines {
-		lines[i] = utils.AutoSpacing(line)
+	// 依原始腳本對齊標點與停頓，讓字幕乾淨無句尾標點、TTS 保留疑問/感嘆/句號語調
+	prosodies := utils.MatchScriptPunctuation(rec.Request.Script, lines)
+	displayLines := make([]string, len(prosodies))
+	for i, p := range prosodies {
+		displayLines[i] = utils.AutoSpacing(p.DisplayText)
 	}
 	provider, err := tts.GetProvider(rec.Request.TTS.Provider, w.cfg)
 	if err != nil {
 		return err
 	}
 
-	// 建立標準靜音檔 (0.2s, PCM 24k, Mono)
-	silencePath := filepath.Join(base, "silence.wav")
-	if _, err := utils.RunCmdContext(ctx, "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "0.2", "-c:a", "pcm_s16le", silencePath); err != nil {
-		return fmt.Errorf("建立靜音檔失敗: %w", err)
-	}
-	silenceDur, _ := utils.AudioDurationSeconds(silencePath)
-
 	var audioParts []string
 	var durations []float64
-	log.Info().Str("job", rec.ID).Int("lines", len(lines)).Msg("開始 TTS 合成")
-	for i, line := range lines {
-		// 1. 文本清洗 (Sanitization)
-		ttsText := strings.ReplaceAll(line, "\n", ", ")
+	log.Info().Str("job", rec.ID).Int("lines", len(prosodies)).Msg("開始 TTS 合成")
+	for i, p := range prosodies {
+		// 1. 文本清洗 (Sanitization)：使用 TTSText 保留原稿句尾標點供語音產生自然語調
+		ttsText := strings.ReplaceAll(p.TTSText, "\n", ", ")
 		ttsText = strings.ReplaceAll(ttsText, "\\", "")
 		ttsText = strings.ReplaceAll(ttsText, "/", "")
 		ttsText = strings.ReplaceAll(ttsText, "*", "")
@@ -213,12 +239,10 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 		// 收集原始 TTS 暫存檔以供後續清理 (D3)
 		tempFiles = append(tempFiles, path)
 
-		// 2. 強制重編碼與修剪 (Re-encode & Trim)
-		// 強制轉為 pcm_s16le 24000Hz mono，確保與靜音檔一致以便 concat 拼接
+		// 2. 強制重編碼、柔和修剪與動態句間停頓 (一步完成，省去額外 silence.wav 與 concat I/O)
 		trimmedPath := strings.TrimSuffix(path, filepath.Ext(path)) + fmt.Sprintf("_%d_processed.wav", i)
-		// 修剪音訊頭部與尾部的靜音，確保說話句間停頓符合預設時長。
-		// 由於 silenceremove 僅支援從開頭剪靜音，需配合 areverse 反轉音訊以修剪尾部。
-		filter := "silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB:detection=peak,areverse,silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB:detection=peak,areverse"
+		// 採用柔和門檻 -55dB 避免吃掉氣音字頭與尾音，前後加極短 0.012s 淡入避免切點爆音，尾端直接接上動態停頓
+		filter := fmt.Sprintf("silenceremove=start_periods=1:start_duration=0:start_threshold=-55dB:detection=peak,afade=t=in:d=0.012,areverse,silenceremove=start_periods=1:start_duration=0:start_threshold=-55dB:detection=peak,afade=t=in:d=0.012,areverse,apad=pad_dur=%.2f", p.PauseSec)
 
 		if out, err := utils.RunCmdContext(ctx, "ffmpeg", "-y", "-i", path, "-af", filter, "-c:a", "pcm_s16le", "-ar", "24000", "-ac", "1", trimmedPath); err != nil {
 			log.Warn().Err(err).Str("output", out).Msg("音訊處理失敗，使用原始檔")
@@ -230,19 +254,14 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 
 		dur, _ := utils.AudioDurationSeconds(trimmedPath)
 
-		// 3. 記錄片段與長度
-		// 每句後面都加一段靜音
+		// 3. 記錄片段與實際總長度（已含句尾動態停頓）
 		audioParts = append(audioParts, trimmedPath)
-		audioParts = append(audioParts, silencePath)
-
-		// 字幕長度 = 語音長度 + 靜音長度
-		// 這樣字幕會顯示直到下一句開始
-		durations = append(durations, dur+silenceDur)
+		durations = append(durations, dur)
 
 		// Update Progress: 15% -> 35%
 		// TTS processing usually takes some time, so we update progress here.
-		if len(lines) > 0 {
-			currentProgress := 15 + int(float64(i+1)/float64(len(lines))*20)
+		if len(prosodies) > 0 {
+			currentProgress := 15 + int(float64(i+1)/float64(len(prosodies))*20)
 			if currentProgress > 35 {
 				currentProgress = 35
 			}
@@ -259,7 +278,7 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 	concatTxt := filepath.Join(base, "voice_list.txt")
 	var list []string
 	for _, p := range audioParts {
-		list = append(list, fmt.Sprintf("file '%s'", p))
+		list = append(list, utils.FormatConcatFileLine(p))
 	}
 	_ = os.WriteFile(concatTxt, []byte(strings.Join(list, "\n")), 0o644)
 
@@ -271,18 +290,6 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 
 	totalVoiceDur, _ := utils.AudioDurationSeconds(voiceOut)
 	log.Info().Str("job", rec.ID).Float64("duration_sec", totalVoiceDur).Msg("語音合併完成")
-
-	// 自動分配素材時長
-	// 注意：BuildVideoTimeline 使用 needDuration + 1000 (語音長度 + 1 秒) 作為 hardLimit
-	// 因此自動分配時也應該基於 totalVoiceDur + 1.0,確保素材能完整覆蓋影片時間軸
-	if rec.Request.AutoDistributeDuration && len(rec.Request.Materials) > 0 {
-		targetDuration := totalVoiceDur + 1.0 // 與 BuildVideoTimeline 的 hardLimit 一致
-		avgDuration := targetDuration / float64(len(rec.Request.Materials))
-		for i := range rec.Request.Materials {
-			rec.Request.Materials[i].DurationSec = avgDuration
-		}
-		log.Info().Str("job", rec.ID).Float64("target_duration", targetDuration).Float64("avg_duration", avgDuration).Int("materials_count", len(rec.Request.Materials)).Msg("自動分配素材時長")
-	}
 
 	var sumDur float64
 	for _, d := range durations {
@@ -296,7 +303,7 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 	}
 	log.Info().Str("job", rec.ID).Float64("scale_factor", scaleFactor).Msg("時間軸縮放")
 
-	subs := utils.BuildTimelineFloat(lines, durations)
+	subs := utils.BuildTimelineFloat(displayLines, durations)
 	subLines := []media.SubtitleLine{}
 	for _, s := range subs {
 		start := int(float64(s.Start) * scaleFactor)
@@ -307,6 +314,17 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 			End:   end,
 		})
 	}
+
+	// 自動分配素材時長（使用區域複本避免污染原始請求，並優先吸附至字幕句尾換場）
+	// 精湊結尾留白 0.5 秒（與 BuildVideoTimeline 的 hardLimit 一致）
+	materialsCopy := make([]job.Material, len(rec.Request.Materials))
+	copy(materialsCopy, rec.Request.Materials)
+	if rec.Request.AutoDistributeDuration && len(materialsCopy) > 0 {
+		targetDuration := totalVoiceDur + 0.5
+		materialsCopy = distributeMaterialsBySentences(materialsCopy, subLines, targetDuration)
+		log.Info().Str("job", rec.ID).Float64("target_duration", targetDuration).Int("materials_count", len(materialsCopy)).Msg("句點對齊自動分配素材時長")
+	}
+
 	subPath, _, err := media.BuildASS(base, rec.Request.SubtitleStyle, subLines, rec.Request.Video.Resolution)
 	if err != nil {
 		return err
@@ -315,7 +333,7 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 
 	// 4. 製作影片片段 (MakeSegments)
 	// 這裡處理每個素材轉檔、縮放、加黑邊、合併音訊
-	segments := media.BuildVideoTimeline(materials, rec.Request.Materials, int(totalVoiceDur*1000))
+	segments := media.BuildVideoTimeline(materials, materialsCopy, int(totalVoiceDur*1000))
 	log.Debug().Str("job", rec.ID).Str("resolution", rec.Request.Video.Resolution).Msg("製作影片片段")
 
 	videoPath, err := media.MakeSegments(ctx, base, rec.Request.Video.Resolution, rec.Request.Video.FPS, rec.Request.Video.Background, segments, rec.Request.Video.Transition, rec.Request.Video.BlurBackground, w.cfg.FFmpegThreads, func(percent int) {
@@ -343,7 +361,7 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 		var coverVoicePath string
 		var coverDuration float64
 
-		if rec.Request.CoverStyle.TitleVoice {
+		if rec.Request.CoverStyle.TitleVoice && strings.TrimSpace(rec.Request.CoverStyle.Title) != "" {
 			// 為標題生成語音
 			titleVoicePath, _, err := provider.Synthesize(
 				rec.Request.CoverStyle.Title,
@@ -361,15 +379,22 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 				coverDuration, _ = utils.AudioDurationSeconds(titleVoicePath)
 			}
 		} else {
+			if rec.Request.CoverStyle.TitleVoice {
+				log.Warn().Str("job", rec.ID).Msg("封面標題為空，跳過 TTS 合成並使用預設時長")
+			}
 			coverDuration = rec.Request.CoverStyle.Duration
+			if coverDuration <= 0 {
+				coverDuration = 2.0
+			}
 		}
 
-		generatedCoverPath, err := media.GenerateCoverVideo(
+		generatedCoverPath, err := media.GenerateCoverVideoWithFPS(
 			ctx,
 			base,
 			rec.Request.CoverStyle,
 			rec.Request.SubtitleStyle,
 			rec.Request.Video.Resolution,
+			rec.Request.Video.FPS,
 			coverVoicePath,
 			coverDuration,
 			w.cfg.FFmpegThreads,
@@ -455,8 +480,8 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 
 	output := filepath.Join(base, "output.mp4")
 
-	subPathFF := filepath.ToSlash(subPath)
-	subPathFF = strings.ReplaceAll(subPathFF, "'", "\\'")
+	// 使用跨平台共用濾鏡路徑跳脫函式（正確處理 Windows 磁碟機冒號與單引號）
+	subPathFF := utils.EscapeFFmpegFilterPath(subPath)
 
 	// 構建字幕 filter
 	videoFilter := fmt.Sprintf("subtitles='%s'", subPathFF)
@@ -490,15 +515,21 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 		videoDur = voiceSeconds
 	}
 
-	// 最終影片長度 = 語音長度 + 1 秒 (與 BuildVideoTimeline 的 hardLimit 一致)
-	// 確保影片不會比語音長太多
-	finalDuration := voiceSeconds + 1.0
+	// 最終影片長度 = 語音長度 + 0.5 秒（與 BuildVideoTimeline 的 hardLimit 一致，俐落收尾）
+	finalDuration := voiceSeconds + 0.5
 	if videoDur < finalDuration {
 		finalDuration = videoDur
 	}
 
-	if bgmInput != "" {
-		// Inputs: 
+	fps := rec.Request.Video.FPS
+	if fps <= 0 {
+		fps = 30
+	}
+	fpsStr := strconv.Itoa(fps)
+	gopStr := strconv.Itoa(fps * 2)
+
+	if bgmInput != "" && rec.Request.BGM.Volume > 0 {
+		// Inputs:
 		// 0: video, 1: bgm, 2: voice
 		// 如果有進度條圖片，則是 0: video, 1: pbar, 2: bgm, 3: voice
 		bgmIdx := "1:a"
@@ -513,11 +544,11 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 		args, pbarFilter = media.BuildProgressBarFilter(progressBarInput, rec.Request.ProgressBar.Direction, finalDuration, videoPath, videoFilter)
 		args = append(args, "-i", bgmInput, "-i", voiceOut)
 
-		filter := fmt.Sprintf(`%s,trim=0:%.3f,setpts=PTS-STARTPTS[vout];[%s]volume=%.2f,aloop=-1:size=0,atrim=0:%.3f,aformat=sample_rates=44100:channel_layouts=stereo[bgm];[%s]aformat=sample_rates=44100:channel_layouts=stereo,volume=3.0,apad=whole_dur=%.3f[tts];[%s]atrim=0:%.3f,aformat=sample_rates=44100:channel_layouts=stereo[video_audio];[video_audio][bgm][tts]amix=inputs=3:duration=first[aout]`,
-			pbarFilter, finalDuration, bgmIdx, rec.Request.BGM.Volume, finalDuration, voiceIdx, finalDuration, videoAudioIdx, finalDuration)
+		filter := buildFinalMixFilter(pbarFilter, bgmIdx, voiceIdx, videoAudioIdx, finalDuration, rec.Request.BGM.Volume)
 
-		args = append(args, "-filter_complex", filter, "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", w.cfg.FFmpegThreads, "-c:a", "aac", "-b:a", "128k", "-t", fmt.Sprintf("%.3f", finalDuration), output)
+		args = append(args, "-filter_complex", filter, "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-g", gopStr, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-r", fpsStr, "-threads", w.cfg.FFmpegThreads, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-t", fmt.Sprintf("%.3f", finalDuration), output)
 	} else {
+		// 無 BGM 或 BGM 音量為 0（略過 sidechaincompress 節省 DS920+ CPU）
 		// Inputs:
 		// 0: video, 1: voice
 		// 如果有進度條圖片，則是 0: video, 1: pbar, 2: voice
@@ -531,10 +562,9 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 		args, pbarFilter = media.BuildProgressBarFilter(progressBarInput, rec.Request.ProgressBar.Direction, finalDuration, videoPath, videoFilter)
 		args = append(args, "-i", voiceOut)
 
-		filter := fmt.Sprintf(`%s,trim=0:%.3f,setpts=PTS-STARTPTS[vout];[%s]aformat=sample_rates=44100:channel_layouts=stereo,volume=2.0,apad=whole_dur=%.3f[tts];[%s]atrim=0:%.3f,aformat=sample_rates=44100:channel_layouts=stereo[video_audio];[video_audio][tts]amix=inputs=2:duration=first[aout]`,
-			pbarFilter, finalDuration, voiceIdx, finalDuration, videoAudioIdx, finalDuration)
+		filter := buildFinalMixFilter(pbarFilter, "", voiceIdx, videoAudioIdx, finalDuration, 0)
 
-		args = append(args, "-filter_complex", filter, "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", w.cfg.FFmpegThreads, "-c:a", "aac", "-b:a", "128k", "-t", fmt.Sprintf("%.3f", finalDuration), output)
+		args = append(args, "-filter_complex", filter, "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-g", gopStr, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-r", fpsStr, "-threads", w.cfg.FFmpegThreads, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-t", fmt.Sprintf("%.3f", finalDuration), output)
 	}
 	if out, err := utils.RunCmdTimeoutContext(ctx, 5*time.Minute, "ffmpeg", args...); err != nil {
 		return fmt.Errorf("合成最終影片失敗: %v / %s", err, out)
@@ -544,28 +574,12 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 	rec.Progress = 90
 	_ = w.store.UpdateJob(rec)
 
-	// 如果有封面，在最終合成後拼接
+	// 如果有封面，在最終合成後直接無重編碼拼接（封面已對齊解析度、FPS、yuv420p 與音訊規格）
 	if coverVideoPath != "" {
-		log.Info().Str("job", rec.ID).Msg("拼接封面到最終影片...")
+		log.Info().Str("job", rec.ID).Msg("無重編碼拼接封面到最終影片...")
 
-		// 先重新編碼封面影片，確保與主影片格式完全一致
-		reEncodedCover := filepath.Join(base, "cover_reencoded.mp4")
-		if _, err := utils.RunCmdTimeoutContext(ctx, 2*time.Minute, "ffmpeg", "-y",
-			"-i", coverVideoPath,
-			"-vf", "setsar=1",
-			"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-			"-threads", w.cfg.FFmpegThreads,
-			"-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
-			"-pix_fmt", "yuv420p",
-			"-r", "30",
-			reEncodedCover); err != nil {
-			log.Warn().Err(err).Msg("重新編碼封面失敗")
-			reEncodedCover = coverVideoPath
-		}
-
-		// 使用 concat demuxer 快速拼接（-c copy）
 		concatListPath := filepath.Join(base, "concat_final.txt")
-		concatContent := fmt.Sprintf("file '%s'\nfile '%s'\n", reEncodedCover, output)
+		concatContent := utils.FormatConcatFileLine(coverVideoPath) + "\n" + utils.FormatConcatFileLine(output) + "\n"
 		if err := os.WriteFile(concatListPath, []byte(concatContent), 0o644); err != nil {
 			log.Warn().Err(err).Msg("寫入拼接列表失敗")
 		} else {
@@ -573,15 +587,16 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 			if _, err := utils.RunCmdTimeoutContext(ctx, 2*time.Minute, "ffmpeg", "-y",
 				"-f", "concat", "-safe", "0", "-i", concatListPath,
 				"-c", "copy",
+				"-movflags", "+faststart",
 				finalWithCover); err != nil {
 				log.Warn().Err(err).Msg("拼接封面失敗，使用原始影片")
 			} else {
-				// 使用 ffmpeg 複製（比 cp/copy 更可靠）
-				if _, err := utils.RunCmdTimeoutContext(ctx, 1*time.Minute, "ffmpeg", "-y",
-					"-i", finalWithCover,
-					"-c", "copy",
-					output); err != nil {
-					log.Warn().Err(err).Msg("複製最終影片失敗")
+				if err := os.Rename(finalWithCover, output); err != nil {
+					if err := utils.CopyFile(finalWithCover, output); err != nil {
+						log.Warn().Err(err).Msg("取代最終影片失敗")
+					} else {
+						log.Info().Str("job", rec.ID).Msg("封面拼接成功")
+					}
 				} else {
 					log.Info().Str("job", rec.ID).Msg("封面拼接成功")
 				}
@@ -589,7 +604,160 @@ func (w *Worker) process(ctx context.Context, rec *job.Record) error {
 		}
 	}
 
+	// 合成成功後清理任務目錄下的中間大體積暫存檔，保留 output.mp4 與 subtitle.ass
+	cleanupJobIntermediates(base)
+
 	rec.Progress = 95
 	_ = w.store.UpdateJob(rec)
 	return nil
+}
+
+// distributeMaterialsBySentences 依字幕句尾時間點智慧吸附切分點，讓換圖與口播節奏同步。
+// 若素材 <= 1 張或無字幕，則退回均分；最終總時長保證精準等於 targetDuration。
+func distributeMaterialsBySentences(materials []job.Material, subLines []media.SubtitleLine, targetDuration float64) []job.Material {
+	out := make([]job.Material, len(materials))
+	copy(out, materials)
+	n := len(out)
+	if n == 0 {
+		return out
+	}
+	if targetDuration <= 0 {
+		return out
+	}
+	if n == 1 {
+		out[0].DurationSec = targetDuration
+		return out
+	}
+	if len(subLines) == 0 {
+		avg := targetDuration / float64(n)
+		for i := range out {
+			out[i].DurationSec = avg
+		}
+		return out
+	}
+
+	const minSegDur = 0.8
+	if targetDuration < float64(n)*minSegDur {
+		avg := targetDuration / float64(n)
+		for i := range out {
+			out[i].DurationSec = avg
+		}
+		return out
+	}
+
+	totalVoiceDur := float64(subLines[len(subLines)-1].End) / 1000.0
+	if totalVoiceDur <= 0 || totalVoiceDur > targetDuration {
+		totalVoiceDur = targetDuration
+	}
+
+	// 蒐集有效句尾候選點（秒）
+	ends := make([]float64, 0, len(subLines))
+	for _, s := range subLines {
+		t := float64(s.End) / 1000.0
+		if t > 0 && t < targetDuration {
+			ends = append(ends, t)
+		}
+	}
+
+	cuts := make([]float64, n+1)
+	cuts[0] = 0
+	cuts[n] = targetDuration
+
+	for k := 1; k < n; k++ {
+		minCut := cuts[k-1] + minSegDur
+		maxCut := targetDuration - float64(n-k)*minSegDur
+		idealSec := (float64(k) / float64(n)) * totalVoiceDur
+
+		bestIdx := -1
+		bestDiff := math.MaxFloat64
+		for idx, e := range ends {
+			if e < minCut || e > maxCut {
+				continue
+			}
+			diff := math.Abs(e - idealSec)
+			if diff < bestDiff {
+				bestDiff = diff
+				bestIdx = idx
+			}
+		}
+
+		if bestIdx >= 0 {
+			cuts[k] = ends[bestIdx]
+		} else {
+			// 找不到合適句尾時，在可用區間內平滑均分
+			fallback := cuts[k-1] + (targetDuration-cuts[k-1])/float64(n-k+1)
+			if fallback < minCut {
+				fallback = minCut
+			} else if fallback > maxCut {
+				fallback = maxCut
+			}
+			cuts[k] = fallback
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		out[i].DurationSec = cuts[i+1] - cuts[i]
+	}
+	return out
+}
+
+// buildFinalMixFilter 建構最終影音合成濾鏡（100% 相容 FFmpeg 4.3，禁用 normalize=0 與 dB 字串）
+// TTS 與 BGM 各自先經 loudnorm 統一響度基準（後接 aformat 鎖回 44.1kHz，避免 loudnorm 192kHz 拖垮 DS920+）。
+func buildFinalMixFilter(pbarFilter, bgmIdx, voiceIdx, videoAudioIdx string, finalDuration, bgmVolume float64) string {
+	// TTS 人聲鏈：高通濾波去除低頻隆隆聲 + 輕度壓縮凝聚人聲 + loudnorm 統一 -15 LUFS
+	const ttsChain = "highpass=f=80,acompressor=threshold=0.1:ratio=2.5:attack=8:release=120:makeup=1.4,loudnorm=I=-15:TP=-1.5:LRA=11,aformat=sample_rates=44100:channel_layouts=stereo"
+	if bgmIdx != "" && bgmVolume > 0 {
+		bgmGain := bgmVolume * 3.0
+		fadeOut := math.Min(1.0, finalDuration*0.5)
+		fadeOutStart := math.Max(0, finalDuration-fadeOut)
+		return fmt.Sprintf(
+			`%s,trim=0:%.3f,setpts=PTS-STARTPTS[vout];`+
+				`[%s]aloop=-1:size=0,atrim=0:%.3f,asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-2:LRA=11,aformat=sample_rates=44100:channel_layouts=stereo,equalizer=f=2000:t=q:w=1.2:g=-2.5,volume=%.4f,afade=t=in:st=0:d=0.3,afade=t=out:st=%.3f:d=%.3f[bgm_raw];`+
+				`[%s]aformat=sample_rates=44100:channel_layouts=stereo,%s,volume=3.3,apad=whole_dur=%.3f,asplit=2[tts_mix][tts_sc];`+
+				`[bgm_raw][tts_sc]sidechaincompress=threshold=0.035:ratio=3:attack=25:release=350[bgm];`+
+				`[%s]atrim=0:%.3f,aformat=sample_rates=44100:channel_layouts=stereo,volume=3.0[video_audio];`+
+				`[video_audio][bgm][tts_mix]amix=inputs=3:duration=first:dropout_transition=0,alimiter=limit=0.89:attack=5:release=50:level=false[aout]`,
+			pbarFilter, finalDuration,
+			bgmIdx, finalDuration, bgmGain, fadeOutStart, fadeOut,
+			voiceIdx, ttsChain, finalDuration,
+			videoAudioIdx, finalDuration,
+		)
+	}
+	return fmt.Sprintf(
+		`%s,trim=0:%.3f,setpts=PTS-STARTPTS[vout];`+
+			`[%s]aformat=sample_rates=44100:channel_layouts=stereo,%s,volume=2.2,apad=whole_dur=%.3f[tts];`+
+			`[%s]atrim=0:%.3f,aformat=sample_rates=44100:channel_layouts=stereo,volume=2.0[video_audio];`+
+			`[video_audio][tts]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.89:attack=5:release=50:level=false[aout]`,
+		pbarFilter, finalDuration,
+		voiceIdx, ttsChain, finalDuration,
+		videoAudioIdx, finalDuration,
+	)
+}
+
+// cleanupJobIntermediates 清理任務合成後不再需要的中間暫存檔，保留 output.mp4 與 subtitle.ass
+func cleanupJobIntermediates(base string) {
+	fixedTargets := []string{
+		"segments",
+		"video.mp4",
+		"voice.wav",
+		"silence.wav",
+		"voice_list.txt",
+		"cover",
+		"cover_reencoded.mp4",
+		"final_with_cover.mp4",
+		"concat_final.txt",
+	}
+	for _, name := range fixedTargets {
+		_ = os.RemoveAll(filepath.Join(base, name))
+	}
+
+	for _, pattern := range []string{"bgm*", "progress_bar*"} {
+		matches, err := filepath.Glob(filepath.Join(base, pattern))
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			_ = os.RemoveAll(m)
+		}
+	}
 }

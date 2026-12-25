@@ -22,7 +22,7 @@ func Load() (*Config, error) {
 	viper.SetDefault("PORT", "8080")
 	viper.SetDefault("STORAGE_PATH", "/data")
 	viper.SetDefault("BGM_PATH", "/assets/bgm")
-	viper.SetDefault("AI_MODEL", "gemini-3.1-flash-lite")
+	viper.SetDefault("AI_MODEL", "gemini-3.5-flash-lite")
 	viper.SetDefault("FFMPEG_THREADS", "3")
 
 	viper.AutomaticEnv()

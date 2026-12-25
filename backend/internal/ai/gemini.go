@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/generative-ai-go/genai"
 	"google.golang.org/api/option"
@@ -29,7 +30,13 @@ func NewClient(apiKey string, modelName string) (*Client, error) {
 }
 
 func (c *Client) SegmentText(text string, maxLen int) ([]string, error) {
-	ctx := context.Background()
+	return c.SegmentTextContext(context.Background(), text, maxLen)
+}
+
+// SegmentTextContext 支援 Context 取消與 30 秒超時的 AI 斷句方法
+func (c *Client) SegmentTextContext(ctx context.Context, text string, maxLen int) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	prompt := fmt.Sprintf(`
 You are a professional video subtitle editor.
 Your task is to segment the provided text into natural, semantically complete subtitle lines.
@@ -42,7 +49,8 @@ Constraints:
 4. Remove Punctuation: REMOVE punctuation marks (e.g., ，。？！「」?!), BUT PRESERVE decimal points in numbers (e.g. 3.14) and percentage signs (%%). The output should contain ONLY text and numbers.
 5. Semantic Integrity: Each segment MUST form a complete semantic unit. DO NOT break in the middle of subject-verb-object structures or split phrases that belong together semantically.
 6. Strict Length Ceiling: Each segment MUST NOT contain more than %d characters. If a sentence is longer than %d characters, split it at a natural grammatical pause (e.g., after conjunctions or before verbs).
-7. Output Format: Pure text with separators. No markdown, no explanations.
+7. Balanced Line Lengths: Under the max length ceiling, keep adjacent segments as balanced in length as possible. Avoid producing isolated short fragments with fewer than 5 characters unless the original text itself is a standalone short sentence.
+8. Output Format: Pure text with separators. No markdown, no explanations.
 
 Examples:
 

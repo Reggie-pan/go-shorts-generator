@@ -108,9 +108,9 @@ func BuildConvertAspectRatioFilter(fillMode, bgColor string, targetW, targetH in
 		return filter, false
 
 	case "blur":
-		// 模糊影片當背景：背景降採樣為 360p 計算 boxblur 再放大，降低 CPU 運算負擔 (最適化 Synology DS920+ Celeron CPU)
+		// 模糊影片當背景：背景降採樣為 360p 計算 boxblur 再以 bicubic 放大並微壓暗，降低 CPU 運算負擔 (最適化 Synology DS920+ Celeron CPU)
 		filter := fmt.Sprintf(
-			"[0:v]scale=w='max(%[1]s,iw*%[2]s/ih)':h='max(%[2]s,ih*%[1]s/iw)':force_original_aspect_ratio=increase,crop=%[1]s:%[2]s,scale=360:-2,boxblur=20:5,scale=%[1]s:%[2]s[bg]; [0:v]scale=w='min(%[1]s,iw*%[2]s/ih)':h='min(%[2]s,ih*%[1]s/iw)':force_original_aspect_ratio=decrease[fg]; [bg][fg]overlay=(W-w)/2:(H-h)/2[v]",
+			"[0:v]scale=w='max(%[1]s,iw*%[2]s/ih)':h='max(%[2]s,ih*%[1]s/iw)':force_original_aspect_ratio=increase,crop=%[1]s:%[2]s,scale=360:-2,boxblur=20:5,scale=%[1]s:%[2]s:flags=bicubic,eq=brightness=-0.08:saturation=0.90[bg]; [0:v]scale=w='min(%[1]s,iw*%[2]s/ih)':h='min(%[2]s,ih*%[1]s/iw)':force_original_aspect_ratio=decrease[fg]; [bg][fg]overlay=(W-w)/2:(H-h)/2[v]",
 			twStr, thStr,
 		)
 		return filter, true
@@ -151,7 +151,12 @@ func ConvertVideoAspectRatio(inputVideo, outputVideo, fillMode, bgColor string, 
 	args = append(args,
 		"-c:v", "libx264",
 		"-preset", "veryfast",
-		"-crf", "23",
+		"-crf", "21",
+		"-g", "60",
+		"-pix_fmt", "yuv420p",
+		"-colorspace", "bt709",
+		"-color_primaries", "bt709",
+		"-color_trc", "bt709",
 		"-c:a", "aac",
 		"-b:a", "128k",
 		"-movflags", "+faststart",
@@ -199,7 +204,12 @@ func ConvertVideoAspectRatioStream(inputVideo string, outWriter io.Writer, fillM
 	args = append(args,
 		"-c:v", "libx264",
 		"-preset", "veryfast",
-		"-crf", "23",
+		"-crf", "21",
+		"-g", "60",
+		"-pix_fmt", "yuv420p",
+		"-colorspace", "bt709",
+		"-color_primaries", "bt709",
+		"-color_trc", "bt709",
 		"-c:a", "aac",
 		"-b:a", "128k",
 		"-f", "mp4",

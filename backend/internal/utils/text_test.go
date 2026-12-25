@@ -72,3 +72,101 @@ func TestSplitScriptSmart(t *testing.T) {
 		t.Errorf("Expected 'This', got '%s'", lines3[0])
 	}
 }
+
+func TestEscapeFFmpegFilterPath(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "Windows path with drive letter",
+			in:   `C:\Users\Reggie\jobs\sub.ass`,
+			want: `C\:/Users/Reggie/jobs/sub.ass`,
+		},
+		{
+			name: "Windows path with quotes and brackets",
+			in:   `D:\work\[test]'s\sub.ass`,
+			want: `D\:/work/\[test\]'\''s/sub.ass`,
+		},
+		{
+			name: "Linux path unchanged",
+			in:   `/app/data/jobs/123/subtitle.ass`,
+			want: `/app/data/jobs/123/subtitle.ass`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EscapeFFmpegFilterPath(tc.in); got != tc.want {
+				t.Errorf("EscapeFFmpegFilterPath(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatConcatFileLine(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "Windows path",
+			in:   `C:\tmp\seg_000.mp4`,
+			want: `file 'C:/tmp/seg_000.mp4'`,
+		},
+		{
+			name: "Path with single quote",
+			in:   `/tmp/it's_seg.mp4`,
+			want: `file '/tmp/it'\''s_seg.mp4'`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatConcatFileLine(tc.in); got != tc.want {
+				t.Errorf("FormatConcatFileLine(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMatchScriptPunctuation(t *testing.T) {
+	script := "懷孕後想拍照留念，又不想跑影樓嗎？這款粉蝴蝶孕肚貼輕輕貼上、位置自己調整。妳會想拍孕肚照，還是等寶寶出生再一起拍？"
+	lines := []string{
+		"懷孕後想拍照留念",
+		"又不想跑影樓嗎",
+		"這款粉蝴蝶孕肚貼輕輕貼上",
+		"位置自己調整",
+		"妳會想拍孕肚照",
+		"還是等寶寶出生再一起拍",
+	}
+
+	got := MatchScriptPunctuation(script, lines)
+	if len(got) != len(lines) {
+		t.Fatalf("expected %d prosody items, got %d", len(lines), len(got))
+	}
+
+	want := []LineProsody{
+		{DisplayText: "懷孕後想拍照留念", TTSText: "懷孕後想拍照留念", PauseSec: 0.18},
+		{DisplayText: "又不想跑影樓嗎", TTSText: "又不想跑影樓嗎？", PauseSec: 0.30},
+		{DisplayText: "這款粉蝴蝶孕肚貼輕輕貼上", TTSText: "這款粉蝴蝶孕肚貼輕輕貼上", PauseSec: 0.12},
+		{DisplayText: "位置自己調整", TTSText: "位置自己調整。", PauseSec: 0.30},
+		{DisplayText: "妳會想拍孕肚照", TTSText: "妳會想拍孕肚照", PauseSec: 0.18},
+		{DisplayText: "還是等寶寶出生再一起拍", TTSText: "還是等寶寶出生再一起拍？", PauseSec: 0.15},
+	}
+
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("item[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// 測試長句內換行（無標點）
+	gotNoPunct := MatchScriptPunctuation("這是一句很長的測試語句", []string{"這是一句很長的", "測試語句"})
+	if gotNoPunct[0].PauseSec != 0.06 || gotNoPunct[0].TTSText != "這是一句很長的" {
+		t.Errorf("expected mid-sentence pause 0.06 without punct, got %+v", gotNoPunct[0])
+	}
+	if gotNoPunct[1].PauseSec != 0.15 {
+		t.Errorf("expected final line pause 0.15, got %+v", gotNoPunct[1])
+	}
+}

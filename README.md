@@ -34,19 +34,21 @@
 
 - **🤖 全自動化流程**：一鍵完成從腳本到成片的複雜工序，無需人工干預。
 - **🧠 AI 智能賦能**：
-  - 整合 **Google Gemini** (預設使用 `gemini-3.1-flash-lite`) 進行精準腳本斷句與語意分析。
-  - 支援 **Edge TTS**（免費）、**Azure TTS v1** 及 **Azure TTS v2** 生成自然流暢的神經網路語音。
+  - 整合 **Google Gemini** (預設使用 `gemini-3.5-flash-lite`) 進行精準腳本斷句與語意分析。
+  - 支援 **Edge TTS**（免費）、**Azure TTS v1** 及 **Azure TTS v2** 生成自然流暢的神經網路語音，並自動保留原稿語氣標點與動態句間停頓。
 - **🎨 高度客製化**：
-  - 支援自訂字幕樣式（字體、顏色、大小、描邊）。
-  - 自由搭配背景音樂、轉場效果與背景模糊處理。
-  - 提供多種運鏡特效：`zoom_in`、`zoom_out`、`pan_left`、`pan_right`、`pan_up`、`pan_down`、`diagonal_pan`、`rotate`、`shake`。
+  - 支援自訂字幕樣式（字體、顏色、大小、描邊、垂直位置），自動粗體強化、動態字距與平滑淡入淡出。
+  - 自由搭配背景音樂（支援雙軌 `loudnorm` 響度統一與人聲自動閃避）、自適應短轉場效果與背景模糊處理。
+  - 獨立前景視窗平緩運鏡與毛玻璃投影背景，提供多種運鏡特效：`zoom_in`、`zoom_out`、`pan_left`、`pan_right`、`pan_up`、`pan_down`、`diagonal_pan`、`rotate`、`shake`。
 - **🎬 標題封面**：
-  - 支援自動生成影片開場封面，含標題文字與漸層/模糊/圖片背景。
-  - 可選標題語音，封面時長根據語音自動調整。
+  - 支援自動生成影片開場封面，含標題文字（0.25s 平滑淡入）與多色漸層/單色/模糊/圖片背景。
+  - 可選標題語音，封面語音自動修剪並與正片響度對齊，封面時長根據語音自動調整。
 - **⏱️ 素材時長自動分配**：
-  - 啟用後系統將根據語音總長度自動平均分配各素材時長。
+  - 啟用後系統將根據語音總長度與字幕句尾自動對齊換場（無法對齊時平滑均分各素材時長）。
+- **📊 動態圖片進度條**：
+  - 支援於主流程或獨立 API 疊加 PNG / GIF / WebP 動態進度條，提供 `top`、`bottom`、`left`、`right` 四方向並依解析度短邊自動縮放。
 - **📐 影片比例轉換器**：
-  - 提供專屬工具，支援將影片輕鬆轉換為 9:16、16:9、1:1 等目標比例，並可自訂填補顏色、模糊影片背景或中央裁切。
+  - 提供專屬工具，支援將影片輕鬆轉換為 `9:16`、`16:9`、`1:1`、`4:5` 等目標比例，並可自訂填補顏色、模糊影片背景或中央裁切。
 - **🐳 容器化部署**：基於 Docker 架構，部署簡單，確保環境一致性。
 
 ## 技術棧 🛠️
@@ -82,7 +84,8 @@ environment:
   - AZURE_TTS_KEY=your_azure_key # 可選 (若使用 Edge TTS 則不需要)
   - AZURE_TTS_REGION=your_azure_region # 可選 (若使用 Edge TTS 則不需要)
   - GEMINI_API_KEY=your_gemini_key # 必填
-  - AI_MODEL=gemini-3.1-flash-lite # Gemini 模型版本
+  - AI_MODEL=gemini-3.5-flash-lite # Gemini 模型版本
+  - FFMPEG_THREADS=3 # 可選 (FFmpeg 執行緒數，預設 3)
 ```
 
 ### 3. 啟動服務
@@ -109,9 +112,10 @@ docker-compose up -d --build
 | `BGM_PATH`         | 背景音樂儲存路徑       |  ○   | `/assets/bgm`           |
 | `TZ`               | 時區設定               |  ○   | `Asia/Taipei`           |
 | `GEMINI_API_KEY`   | Google Gemini API 金鑰 |  ✓   | `AIza...`               |
-| `AI_MODEL`         | 使用的 Gemini 模型版本 |  ○   | `gemini-3.1-flash-lite` |
+| `AI_MODEL`         | 使用的 Gemini 模型版本 |  ○   | `gemini-3.5-flash-lite` |
 | `AZURE_TTS_KEY`    | Azure TTS 服務金鑰     |  ✗   | `...`                   |
 | `AZURE_TTS_REGION` | Azure TTS 服務區域     |  ✗   | `japaneast`             |
+| `FFMPEG_THREADS`   | FFmpeg 執行緒數        |  ○   | `3`                     |
 
 > ✓ 必填　✗ 可選（若使用 Edge TTS 則不需要）　○ 預設值可用
 
@@ -126,8 +130,9 @@ docker-compose up -d --build
     - 選擇 **TTS 語音提供者** (`edge_tts`、`azure_v1`、`azure_v2`)。
     - 設定 **字幕樣式** (字體、顏色、大小、描邊)。
     - 調整 **影片設定** (解析度、fps、背景模糊、轉場效果)。
-    - 可選擇是否啟用 **素材時長自動分配**。
+    - 可選擇是否啟用 **素材時長自動分配**（依字幕句尾自動對齊換場）。
     - 設定 **封面樣式** (標題、背景類型、是否生成標題語音)。
+    - 可選擇是否啟用 **動態圖片進度條** (圖片路徑或 URL、移動方向)。
 
 4.  **提交任務** ▶️
     - 點擊「建立任務」，系統將自動開始處理。

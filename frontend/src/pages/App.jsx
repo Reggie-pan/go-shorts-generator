@@ -1061,7 +1061,7 @@ export default function App() {
                   <input 
                     type="number" 
                     step="0.1"
-                    value={form.cover_style?.title_style?.outline_width || 2} 
+                    value={form.cover_style?.title_style?.outline_width ?? 2} 
                     onChange={(e) => setForm({ ...form, cover_style: { ...form.cover_style, title_style: { ...form.cover_style?.title_style, outline_width: Number(e.target.value) } } })} 
                   />
                 </div>

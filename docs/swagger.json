@@ -2,7 +2,7 @@
   "openapi": "3.0.1",
   "info": {
     "title": "GoShortsGenerator API",
-    "version": "1.10.5",
+    "version": "1.11.0",
     "description": "短影片自動生成任務 API"
   },
   "tags": [
@@ -255,7 +255,9 @@
                 "type": "object",
                 "properties": {
                   "text": { "type": "string", "example": "預覽文字 Preview", "description": "要預覽的文字" },
-                  "style": { "$ref": "#/components/schemas/SubtitleStyle" }
+                  "style": { "$ref": "#/components/schemas/SubtitleStyle" },
+                  "background": { "type": "string", "example": "000000", "description": "預覽背景顏色 (Hex，可不含 #)" },
+                  "resolution": { "type": "string", "example": "1080x1920", "description": "預覽畫布解析度" }
                 }
               }
             }
@@ -294,7 +296,7 @@
       "post": {
         "tags": ["Utilities"],
         "summary": "轉換影片解析度與比例",
-        "description": "傳送影片（上傳檔案 file 或提供 video_url / video_path）並設定目標比例（如 9:16、16:9、1:1）與空白填補模式（color 填補顏色、blur 模糊背景、crop 中央裁切），直接返回轉換後的影片串流 (MP4)",
+        "description": "傳送影片（上傳檔案 file 或提供 video_url / video_path）並設定目標比例（如 9:16、16:9、1:1、4:5）與空白填補模式（color 填補顏色、blur 模糊背景、crop 中央裁切），直接返回轉換後的影片串流 (MP4)",
         "requestBody": {
           "required": true,
           "content": {
@@ -342,6 +344,14 @@
       "get": {
         "tags": ["Utilities"],
         "summary": "Swagger 文件（本檔）",
+        "parameters": [
+          {
+            "name": "lang",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["zh-TW", "zh-CN", "en"], "default": "zh-TW" },
+            "description": "API 文件語系"
+          }
+        ],
         "responses": { "200": { "description": "OK" } }
       }
     }
@@ -351,12 +361,16 @@
       "SubtitleStyle": {
         "type": "object",
         "properties": {
-          "font": { "type": "string", "example": "Noto Sans TC", "description": "字型名稱" },
+          "font": { "type": "string", "example": "Noto Sans CJK TC", "description": "字型名稱" },
           "size": { "type": "integer", "example": 36, "description": "字體大小 (px)" },
           "color": { "type": "string", "example": "FFFFFF", "description": "字體顏色 (Hex, 不含 #)" },
-          "y_offset": { "type": "integer", "example": 70, "description": "垂直偏移量 (px)" },
+          "y_offset": {
+            "type": "integer",
+            "example": 70,
+            "description": "垂直偏移量 (px)。字幕為距離影片底部高度；封面標題為相對畫面正中央偏移（正數往下移、負數往上移）"
+          },
           "max_line_width": { "type": "integer", "example": 16, "description": "每行最大字數" },
-          "outline_width": { "type": "number", "example": 1.5, "description": "描邊寬度" },
+          "outline_width": { "type": "number", "example": 1.5, "description": "描邊寬度（支援明確傳入 0 表示無描邊）" },
           "outline_color": { "type": "string", "example": "000000", "description": "描邊顏色 (Hex)" }
         }
       },
@@ -375,7 +389,7 @@
           },
           "extend_duration": {
             "type": "number",
-            "description": "延長時長（秒），封面語音結束後延長的時間",
+            "description": "延長時長（秒），封面結束後延長的時間（有語音與無語音皆適用）",
             "default": 0,
             "example": 0
           },
@@ -434,7 +448,7 @@
               "properties": {
                 "type": { "type": "string", "enum": ["image", "video"], "description": "素材類型" },
                 "source": { "type": "string", "enum": ["upload", "url"], "description": "素材來源" },
-                "path_or_url": { "type": "string", "description": "檔案路徑或 URL" },
+                "path": { "type": "string", "example": "https://example.com/image.jpg", "description": "檔案路徑或 URL" },
                 "duration_sec": {
                   "type": "number",
                   "description": "持續時間 (秒)，當 auto_distribute_duration=true 時可為 0"
@@ -464,7 +478,7 @@
                   ]
                 }
               },
-              "required": ["type", "source", "path_or_url", "duration_sec"]
+              "required": ["type", "source", "path", "duration_sec"]
             }
           },
           "tts": {
@@ -482,9 +496,17 @@
             "type": "object",
             "description": "影片輸出設定",
             "properties": {
-              "resolution": { "type": "string", "example": "1080x1920" },
-              "fps": { "type": "integer", "example": 30 },
-              "speed": { "type": "number", "example": 1.0 }
+              "resolution": { "type": "string", "example": "1080x1920", "description": "輸出解析度（例如 1080x1920、720x1280、1080x1080、1920x1080）" },
+              "fps": { "type": "integer", "example": 30, "description": "輸出幀率 (FPS)" },
+              "background": { "type": "string", "example": "000000", "description": "補邊背景顏色 (Hex，不含 #)" },
+              "blur_background": { "type": "boolean", "default": false, "description": "是否啟用模糊背景" },
+              "transition": {
+                "type": "string",
+                "enum": ["none", "fade", "wipeleft", "wiperight", "slideleft", "slideright", "circleopen", "circleclose"],
+                "default": "none",
+                "example": "none",
+                "description": "片段轉場效果（轉場時長會依最短片段自動適配於 0.25~0.50 秒）"
+              }
             }
           },
           "bgm": {
@@ -492,8 +514,8 @@
             "description": "背景音樂設定",
             "properties": {
               "source": { "type": "string", "enum": ["upload", "url", "preset", "none"], "example": "preset" },
-              "path_or_url_or_name": { "type": "string", "example": "happy.mp3" },
-              "volume": { "type": "number", "example": 0.2 }
+              "path": { "type": "string", "example": "happy.mp3", "description": "檔案路徑、URL 或預設檔名（source 為 preset 時可傳 random 隨機挑選）" },
+              "volume": { "type": "number", "default": 0.25, "minimum": 0, "maximum": 1, "example": 0.2, "description": "背景音樂音量 0~1（支援明確傳入 0 靜音）" }
             }
           },
           "subtitle_style": { "$ref": "#/components/schemas/SubtitleStyle" },
@@ -501,7 +523,7 @@
           "progress_bar": { "$ref": "#/components/schemas/ProgressBar" },
           "auto_distribute_duration": {
             "type": "boolean",
-            "description": "是否自動平均分配素材時長（根據語音總長度）",
+            "description": "是否依語音總長度與字幕句尾自動對齊換場分配素材時長（無法對齊時平滑均分）",
             "default": false
           }
         },

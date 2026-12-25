@@ -49,8 +49,8 @@ func TestBuildConvertAspectRatioFilter(t *testing.T) {
 	if !isComplex {
 		t.Errorf("blur filter should be complex")
 	}
-	if !strings.Contains(filter, "boxblur=20:5") {
-		t.Errorf("filter missing boxblur: %s", filter)
+	if !strings.Contains(filter, "boxblur=20:5") || !strings.Contains(filter, "flags=bicubic") || !strings.Contains(filter, "eq=brightness=-0.08:saturation=0.90") {
+		t.Errorf("filter missing expected blur/bicubic/eq parameters: %s", filter)
 	}
 
 	// 3. Crop filter

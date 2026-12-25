@@ -2,7 +2,7 @@
   "openapi": "3.0.1",
   "info": {
     "title": "GoShortsGenerator API",
-    "version": "1.10.5",
+    "version": "1.11.0",
     "description": "Short Video Automatic Generation Task API"
   },
   "tags": [
@@ -265,7 +265,9 @@
                 "type": "object",
                 "properties": {
                   "text": { "type": "string", "example": "Preview Text", "description": "Text to preview" },
-                  "style": { "$ref": "#/components/schemas/SubtitleStyle" }
+                  "style": { "$ref": "#/components/schemas/SubtitleStyle" },
+                  "background": { "type": "string", "example": "000000", "description": "Preview background color (Hex, optional #)" },
+                  "resolution": { "type": "string", "example": "1080x1920", "description": "Preview canvas resolution" }
                 }
               }
             }
@@ -304,7 +306,7 @@
       "post": {
         "tags": ["Utilities"],
         "summary": "Convert video resolution and aspect ratio",
-        "description": "Send video (upload file or provide video_url / video_path) and set target ratio (e.g. 9:16, 16:9, 1:1) and fill mode (color: fill color, blur: blur background, crop: center crop), directly returns converted video stream (MP4)",
+        "description": "Send video (upload file or provide video_url / video_path) and set target ratio (e.g. 9:16, 16:9, 1:1, 4:5) and fill mode (color: fill color, blur: blur background, crop: center crop), directly returns converted video stream (MP4)",
         "requestBody": {
           "required": true,
           "content": {
@@ -348,6 +350,14 @@
       "get": {
         "tags": ["Utilities"],
         "summary": "Swagger document (this file)",
+        "parameters": [
+          {
+            "name": "lang",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["zh-TW", "zh-CN", "en"], "default": "zh-TW" },
+            "description": "API documentation language"
+          }
+        ],
         "responses": { "200": { "description": "OK" } }
       }
     }
@@ -357,12 +367,16 @@
       "SubtitleStyle": {
         "type": "object",
         "properties": {
-          "font": { "type": "string", "example": "Noto Sans TC", "description": "Font name" },
+          "font": { "type": "string", "example": "Noto Sans CJK TC", "description": "Font name" },
           "size": { "type": "integer", "example": 36, "description": "Font size (px)" },
           "color": { "type": "string", "example": "FFFFFF", "description": "Font color (Hex, without #)" },
-          "y_offset": { "type": "integer", "example": 70, "description": "Vertical offset (px)" },
+          "y_offset": {
+            "type": "integer",
+            "example": 70,
+            "description": "Vertical offset (px). Distance from bottom for subtitles; offset from center for cover titles (positive moves down, negative moves up)"
+          },
           "max_line_width": { "type": "integer", "example": 16, "description": "Max characters per line" },
-          "outline_width": { "type": "number", "example": 1.5, "description": "Outline width" },
+          "outline_width": { "type": "number", "example": 1.5, "description": "Outline width (explicit 0 disables outline)" },
           "outline_color": { "type": "string", "example": "000000", "description": "Outline color (Hex)" }
         }
       },
@@ -381,7 +395,7 @@
           },
           "extend_duration": {
             "type": "number",
-            "description": "Extended duration (seconds) after cover voice ends",
+            "description": "Extended duration (seconds) after cover ends (applies with or without voice)",
             "default": 0,
             "example": 0
           },
@@ -446,7 +460,7 @@
               "properties": {
                 "type": { "type": "string", "enum": ["image", "video"], "description": "Material type" },
                 "source": { "type": "string", "enum": ["upload", "url"], "description": "Material source" },
-                "path_or_url": { "type": "string", "description": "File path or URL" },
+                "path": { "type": "string", "example": "https://example.com/image.jpg", "description": "File path or URL" },
                 "duration_sec": {
                   "type": "number",
                   "description": "Duration (seconds). Can be 0 when auto_distribute_duration=true"
@@ -476,7 +490,7 @@
                   ]
                 }
               },
-              "required": ["type", "source", "path_or_url", "duration_sec"]
+              "required": ["type", "source", "path", "duration_sec"]
             }
           },
           "tts": {
@@ -494,9 +508,17 @@
             "type": "object",
             "description": "Video output settings",
             "properties": {
-              "resolution": { "type": "string", "example": "1080x1920" },
-              "fps": { "type": "integer", "example": 30 },
-              "speed": { "type": "number", "example": 1.0 }
+              "resolution": { "type": "string", "example": "1080x1920", "description": "Output resolution (e.g. 1080x1920, 720x1280, 1080x1080, 1920x1080)" },
+              "fps": { "type": "integer", "example": 30, "description": "Output frame rate (FPS)" },
+              "background": { "type": "string", "example": "000000", "description": "Pad background color (Hex, without #)" },
+              "blur_background": { "type": "boolean", "default": false, "description": "Enable blurred background" },
+              "transition": {
+                "type": "string",
+                "enum": ["none", "fade", "wipeleft", "wiperight", "slideleft", "slideright", "circleopen", "circleclose"],
+                "default": "none",
+                "example": "none",
+                "description": "Clip transition effect (duration adapts automatically between 0.25~0.50s based on shortest clip)"
+              }
             }
           },
           "bgm": {
@@ -504,8 +526,8 @@
             "description": "Background music settings",
             "properties": {
               "source": { "type": "string", "enum": ["upload", "url", "preset", "none"], "example": "preset" },
-              "path_or_url_or_name": { "type": "string", "example": "happy.mp3" },
-              "volume": { "type": "number", "example": 0.2 }
+              "path": { "type": "string", "example": "happy.mp3", "description": "File path, URL, or preset filename (pass 'random' when source is preset to pick randomly)" },
+              "volume": { "type": "number", "default": 0.25, "minimum": 0, "maximum": 1, "example": 0.2, "description": "BGM volume 0~1 (explicit 0 mutes BGM)" }
             }
           },
           "subtitle_style": { "$ref": "#/components/schemas/SubtitleStyle" },
@@ -513,7 +535,7 @@
           "progress_bar": { "$ref": "#/components/schemas/ProgressBar" },
           "auto_distribute_duration": {
             "type": "boolean",
-            "description": "Automatically distribute material duration evenly based on total voice length",
+            "description": "Automatically distribute material durations snapped to subtitle sentence endings based on voice length (smooth fallback when needed)",
             "default": false
           }
         },

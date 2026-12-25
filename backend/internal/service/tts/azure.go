@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -30,7 +31,7 @@ func (a *AzureProvider) Synthesize(text, voice, locale string, speed, pitch floa
 	rate := fmt.Sprintf("%+.0f%%", (speed-1.0)*100)
 	pitchStr := fmt.Sprintf("%+.0f%%", pitch*100)
 	ssml := fmt.Sprintf(`<speak version='1.0' xml:lang='%s'><voice name='%s'><prosody rate='%s' pitch='%s'>%s</prosody></voice></speak>`,
-		locale, voice, rate, pitchStr, text)
+		html.EscapeString(locale), html.EscapeString(voice), rate, pitchStr, html.EscapeString(text))
 
 	url := fmt.Sprintf("https://%s.tts.speech.microsoft.com/cognitiveservices/v1", a.Region)
 	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewBufferString(ssml))

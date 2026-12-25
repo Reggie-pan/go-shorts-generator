@@ -6,15 +6,17 @@ import (
 )
 
 type Queue struct {
-	ch     chan string
-	cancel map[string]bool
-	mu     sync.Mutex
+	ch          chan string
+	cancel      map[string]bool
+	cancelFuncs map[string]context.CancelFunc
+	mu          sync.Mutex
 }
 
 func NewQueue(size int) *Queue {
 	return &Queue{
-		ch:     make(chan string, size),
-		cancel: map[string]bool{},
+		ch:          make(chan string, size),
+		cancel:      map[string]bool{},
+		cancelFuncs: map[string]context.CancelFunc{},
 	}
 }
 
@@ -35,10 +37,35 @@ func (q *Queue) PopWithContext(ctx context.Context) (string, error) {
 	}
 }
 
-func (q *Queue) Cancel(id string) {
+// RegisterCancel 註冊執行中任務的 CancelFunc，以便取消時能立即中斷子程序
+func (q *Queue) RegisterCancel(id string, cancelFn context.CancelFunc) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.cancelFuncs == nil {
+		q.cancelFuncs = map[string]context.CancelFunc{}
+	}
+	q.cancelFuncs[id] = cancelFn
+	// 若註冊前已被標記取消，立即觸發
+	if q.cancel[id] && cancelFn != nil {
+		cancelFn()
+	}
+}
+
+// UnregisterCancel 移除已結束任務的 CancelFunc
+func (q *Queue) UnregisterCancel(id string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.cancelFuncs, id)
+}
+
+func (q *Queue) Cancel(id string) {
+	q.mu.Lock()
 	q.cancel[id] = true
+	fn := q.cancelFuncs[id]
+	q.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (q *Queue) IsCanceled(id string) bool {
@@ -51,4 +78,5 @@ func (q *Queue) RemoveCancel(id string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	delete(q.cancel, id)
+	delete(q.cancelFuncs, id)
 }

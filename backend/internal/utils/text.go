@@ -90,7 +90,7 @@ func SplitScript(script string, maxLen int) []string {
 		}
 	}
 
-	// 智能合併：如果連續兩個片段總長度 <= maxLen，則合併
+	// 智能合併：優先合併相鄰短句，並避免出現 < 5 字的孤立碎句（在 <= maxLen 範圍內）
 	merged := make([]string, 0, len(res))
 	i := 0
 	for i < len(res) {
@@ -105,11 +105,125 @@ func SplitScript(script string, maxLen int) []string {
 				continue
 			}
 		}
+		// 若本句為 < 5 字孤立碎句且可併入前一句，優先回併以維持節奏均衡
+		if utf8.RuneCountInString(current) < 5 && len(merged) > 0 {
+			prev := merged[len(merged)-1]
+			if utf8.RuneCountInString(prev+current) <= maxLen {
+				merged[len(merged)-1] = prev + current
+				i++
+				continue
+			}
+		}
 		merged = append(merged, current)
 		i++
 	}
 
 	return merged
+}
+
+// LineProsody 代表單行字幕對應的顯示文字、TTS 合成文字與句尾停頓秒數
+type LineProsody struct {
+	DisplayText string
+	TTSText     string
+	PauseSec    float64
+}
+
+// MatchScriptPunctuation 將斷好的字幕行依序對照原始腳本，還原句尾語氣標點與動態停頓時間
+func MatchScriptPunctuation(script string, lines []string) []LineProsody {
+	out := make([]LineProsody, len(lines))
+	if len(lines) == 0 {
+		return out
+	}
+
+	scriptRunes := []rune(script)
+	cursor := 0
+
+	for i, rawLine := range lines {
+		display := strings.TrimSpace(rawLine)
+		ttsText := display
+		pauseSec := 0.06 // 預設：無標點（長句內換行）
+
+		if display != "" && cursor < len(scriptRunes) {
+			// 先以整行文字在剩餘原稿中搜尋
+			matchedEnd := -1
+			lineRunes := []rune(display)
+
+			// 跳過前導空白與標點尋找精確匹配
+			if idx := findRunesSubslice(scriptRunes[cursor:], lineRunes); idx >= 0 {
+				matchedEnd = cursor + idx + len(lineRunes)
+			} else {
+				// 若整行因空白差異或 AI 微調無法完全匹配，改取行尾最多 4 字進行錨點定位
+				tailLen := len(lineRunes)
+				if tailLen > 4 {
+					tailLen = 4
+				}
+				tail := lineRunes[len(lineRunes)-tailLen:]
+				if idx := findRunesSubslice(scriptRunes[cursor:], tail); idx >= 0 {
+					matchedEnd = cursor + idx + len(tail)
+				}
+			}
+
+			if matchedEnd >= 0 {
+				cursor = matchedEnd
+				// 跳過行尾與標點之間的空白
+				p := matchedEnd
+				for p < len(scriptRunes) && (scriptRunes[p] == ' ' || scriptRunes[p] == '\t' || scriptRunes[p] == '\r' || scriptRunes[p] == '\n') {
+					p++
+				}
+				if p < len(scriptRunes) {
+					punct := scriptRunes[p]
+					switch punct {
+					case '？', '?', '！', '!', '。':
+						// 保留句尾疑問/感嘆/結束標點給 TTS，使語調自然
+						if !strings.HasSuffix(ttsText, string(punct)) {
+							ttsText += string(punct)
+						}
+						pauseSec = 0.30
+						cursor = p + 1
+					case '，', ',', '；', ';', '：', ':':
+						pauseSec = 0.18
+						cursor = p + 1
+					case '、':
+						pauseSec = 0.12
+						cursor = p + 1
+					}
+				}
+			}
+		}
+
+		// 最後一句固定 0.15s 乾淨收尾
+		if i == len(lines)-1 {
+			pauseSec = 0.15
+		}
+
+		out[i] = LineProsody{
+			DisplayText: display,
+			TTSText:     ttsText,
+			PauseSec:    pauseSec,
+		}
+	}
+
+	return out
+}
+
+// findRunesSubslice 在 haystack 中尋找 needle 首次出現的 rune 索引，未找到回傳 -1
+func findRunesSubslice(haystack, needle []rune) int {
+	if len(needle) == 0 || len(needle) > len(haystack) {
+		return -1
+	}
+	for i := 0; i <= len(haystack)-len(needle); i++ {
+		match := true
+		for j := 0; j < len(needle); j++ {
+			if haystack[i+j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }
 
 type SubtitleSegment struct {

@@ -1,6 +1,7 @@
 package job
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -18,6 +19,48 @@ type Material struct {
 	Mute        bool    `json:"mute"`   // 是否靜音 (僅 video 有效)
 	Volume      float64 `json:"volume"` // 音量 0~1 (僅 video 且不靜音有效)
 	Effect      string  `json:"effect"` // 運鏡特效 (僅 image 有效)
+	volumeSet   bool    // 是否由 JSON 明確傳入 volume
+}
+
+// UnmarshalJSON 追蹤 volume 欄位是否由 JSON 明確傳入（區分未傳與傳入 0）
+func (m *Material) UnmarshalJSON(data []byte) error {
+	type alias Material
+	var raw alias
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*m = Material(raw)
+	if v, ok := fields["volume"]; ok && strings.TrimSpace(string(v)) != "null" {
+		m.volumeSet = true
+	}
+	return nil
+}
+
+// EffectiveVolume 取得素材實際有效音量（0~1）
+func (m Material) EffectiveVolume() float64 {
+	if m.Mute {
+		return 0
+	}
+	if m.volumeSet {
+		if m.Volume < 0 {
+			return 0
+		}
+		if m.Volume > 1 {
+			return 1
+		}
+		return m.Volume
+	}
+	if m.Volume <= 0 {
+		return 1.0
+	}
+	if m.Volume > 1 {
+		return 1
+	}
+	return m.Volume
 }
 
 type TTSSetting struct {
@@ -37,19 +80,71 @@ type VideoSetting struct {
 }
 
 type BGMSetting struct {
-	Source string  `json:"source"`
-	Path   string  `json:"path"`
-	Volume float64 `json:"volume"`
+	Source    string  `json:"source"`
+	Path      string  `json:"path"`
+	Volume    float64 `json:"volume"`
+	volumeSet bool    // 是否由 JSON 明確傳入 volume
+}
+
+// UnmarshalJSON 追蹤 BGM volume 欄位是否由 JSON 明確傳入（區分未傳與傳入 0）
+func (b *BGMSetting) UnmarshalJSON(data []byte) error {
+	type alias BGMSetting
+	var raw alias
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*b = BGMSetting(raw)
+	if v, ok := fields["volume"]; ok && strings.TrimSpace(string(v)) != "null" {
+		b.volumeSet = true
+	}
+	return nil
 }
 
 type SubtitleStyle struct {
-	Font         string  `json:"font"`
-	Size         int     `json:"size"`
-	Color        string  `json:"color"`
-	YOffset      int     `json:"y_offset"`
-	OutlineWidth float64 `json:"outline_width"`
-	OutlineColor string  `json:"outline_color"`
-	MaxLineWidth int     `json:"max_line_width"`
+	Font            string  `json:"font"`
+	Size            int     `json:"size"`
+	Color           string  `json:"color"`
+	YOffset         int     `json:"y_offset"`
+	OutlineWidth    float64 `json:"outline_width"`
+	OutlineColor    string  `json:"outline_color"`
+	MaxLineWidth    int     `json:"max_line_width"`
+	outlineWidthSet bool    // 是否由 JSON 明確傳入 outline_width
+}
+
+// UnmarshalJSON 追蹤 outline_width 欄位是否由 JSON 明確傳入（區分未傳與傳入 0）
+func (s *SubtitleStyle) UnmarshalJSON(data []byte) error {
+	type alias SubtitleStyle
+	var raw alias
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*s = SubtitleStyle(raw)
+	if v, ok := fields["outline_width"]; ok && strings.TrimSpace(string(v)) != "null" {
+		s.outlineWidthSet = true
+	}
+	return nil
+}
+
+// EffectiveOutlineWidth 取得實際有效邊框寬度（>= 0）
+func (s SubtitleStyle) EffectiveOutlineWidth(defaultVal float64) float64 {
+	if s.outlineWidthSet {
+		if s.OutlineWidth < 0 {
+			return 0
+		}
+		return s.OutlineWidth
+	}
+	if s.OutlineWidth <= 0 {
+		return defaultVal
+	}
+	return s.OutlineWidth
 }
 
 // CoverStyle 封面樣式設定
@@ -147,7 +242,9 @@ func (r *JobCreateRequest) Validate() error {
 	if r.BGM.Source != "none" && r.BGM.Path == "" {
 		return fmt.Errorf("bgm.path is required when source is not none")
 	}
-	if r.BGM.Volume == 0 {
+	if r.BGM.Volume < 0 {
+		r.BGM.Volume = 0
+	} else if !r.BGM.volumeSet && r.BGM.Volume == 0 {
 		r.BGM.Volume = 0.25
 	}
 	if r.SubtitleStyle.Font == "" {
@@ -159,7 +256,9 @@ func (r *JobCreateRequest) Validate() error {
 	if r.SubtitleStyle.MaxLineWidth == 0 {
 		r.SubtitleStyle.MaxLineWidth = 16
 	}
-	if r.SubtitleStyle.OutlineWidth == 0 {
+	if r.SubtitleStyle.OutlineWidth < 0 {
+		r.SubtitleStyle.OutlineWidth = 0
+	} else if !r.SubtitleStyle.outlineWidthSet && r.SubtitleStyle.OutlineWidth == 0 {
 		r.SubtitleStyle.OutlineWidth = 0.1
 	}
 	if r.SubtitleStyle.OutlineColor == "" {

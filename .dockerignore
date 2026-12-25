@@ -2,7 +2,8 @@
 .gitignore
 .dockerignore
 .agent
-node_modules
+**/node_modules
+data
 backend/vendor
 frontend/dist
 .env
